@@ -1,0 +1,905 @@
+package com.ramil.durakbot;
+
+import java.util.*;
+
+/**
+ * Durak 24 Pro Beyin (v7):
+ * 1. Kozır bilinmədən (trump == 0) heç vaxt kor-koranə gediş etmir.
+ * 2. Dəstənin altındakı açıq kozır kartını (məs. Q♣) yadda saxlayır.
+ * 3. Masadakı kartları nəzərə alan dəqiq qalan kozır hesabı (HUD uyğunluğu).
+ * 4. Yumşaldılmış Perevod filtri + aqressiv cütlük/üçlük və podkid təzyiqi.
+ */
+public class Brain {
+    private static final int PLAY = 0, BEAT = 1, TRANSFER = 2, TAKE = 3, DONE = 4;
+
+    private static final int TT_BITS = 19;
+    private static final int TT_SIZE = 1 << TT_BITS;
+    private static final int TT_MASK = TT_SIZE - 1;
+    private static final int FLAG_EXACT = 0, FLAG_LOWER = 1, FLAG_UPPER = 2;
+
+    private final long[] ttHi = new long[TT_SIZE];
+    private final long[] ttLo = new long[TT_SIZE];
+    private final byte[] ttVal = new byte[TT_SIZE];
+    private final int[] ttGen = new int[TT_SIZE];
+    private int currentGen = 1;
+
+    private static final int MAX_DEPTH = 145;
+    private final long[] pathHi = new long[MAX_DEPTH + 4];
+    private final long[] pathLo = new long[MAX_DEPTH + 4];
+    private int pathLen = 0;
+
+    private int discard;
+    private int oppKnown;
+    private int bout;
+    private int myBout;
+    private int pendingPlayed;
+    private int prevStableHand;
+    private int tableSeenOnce;
+    private int trumpCardIdx = -1;
+    private int oppN = 6;
+    private boolean wasAttacking;
+    private boolean sawDeck;
+    private int newGameStreak;
+    private final int[] conflictStreak = new int[24];
+
+    private int nodes;
+    long budgetNs = 1_500_000_000L;
+    private long exactDeadline;
+    private volatile String lastSource = "Hazır";
+    private final Random rnd = new Random();
+
+    static int index(Vision.Card c) {
+        return (c.rank - 9) * 4 + "SHDC".indexOf(c.suit);
+    }
+
+    static int mask(List<Vision.Card> l) {
+        int m = 0;
+        for (Vision.Card c : l) {
+            int idx = index(c);
+            if (idx >= 0 && idx < 24) m |= 1 << idx;
+        }
+        return m;
+    }
+
+    static int suitMask(int suitIdx) {
+        int m = 0;
+        for (int r = 0; r < 6; r++) m |= 1 << ((r << 2) | suitIdx);
+        return m;
+    }
+
+    public synchronized void reset() {
+        discard = oppKnown = bout = myBout = prevStableHand = tableSeenOnce = pendingPlayed = 0;
+        trumpCardIdx = -1;
+        oppN = 6;
+        wasAttacking = false;
+        sawDeck = false;
+        newGameStreak = 0;
+        Arrays.fill(conflictStreak, 0);
+        lastSource = "Yeni oyun";
+    }
+
+    public synchronized void setTrumpCard(int cardIdx) {
+        if (cardIdx >= 0 && cardIdx < 24) {
+            this.trumpCardIdx = cardIdx;
+        }
+    }
+
+    public int trumpCardIdx() { return trumpCardIdx; }
+    public int gone() { return Integer.bitCount(discard); }
+    public int discardMask() { return discard; }
+    public int oppKnownMask() { return oppKnown; }
+    public int oppKnownCount() { return Integer.bitCount(oppKnown); }
+    public int oppCardsEstimate() { return oppN; }
+    public String lastSource() { return lastSource; }
+
+    public int deckLeft(int myCount, int tableCount) {
+        if (!sawDeck) return 0;
+        int left = 24 - Integer.bitCount(discard) - myCount - tableCount - oppN;
+        return Math.max(0, left);
+    }
+
+    public String discardText(char trump) { return formatMask(discard, trump); }
+    public String oppKnownText(char trump) { return formatMask(oppKnown, trump); }
+
+    public String aliveTrumpsText(char trump, int myMask) {
+        return aliveTrumpsText(trump, myMask, bout);
+    }
+
+    public String aliveTrumpsText(char trump, int myMask, int tableMask) {
+        int t = "SHDC".indexOf(trump);
+        if (t < 0) return "?";
+        int alive = suitMask(t) & ~(discard | myMask | tableMask);
+        return alive == 0 ? "Yoxdur" : formatMask(alive, trump);
+    }
+
+    public int aliveTrumpsCount(char trump, int myMask) {
+        return aliveTrumpsCount(trump, myMask, bout);
+    }
+
+    public int aliveTrumpsCount(char trump, int myMask, int tableMask) {
+        int t = "SHDC".indexOf(trump);
+        if (t < 0) return 0;
+        return Integer.bitCount(suitMask(t) & ~(discard | myMask | tableMask));
+    }
+
+    public static String formatMask(int m, char trump) {
+        if (m == 0) return "—";
+        StringBuilder sb = new StringBuilder();
+        String suits = "SHDC";
+        if (trump != 0 && suits.indexOf(trump) >= 0) {
+            suits = suits.replace("" + trump, "") + trump;
+        }
+        String[] ranks = {"9", "10", "J", "Q", "K", "A"};
+        for (int si = 0; si < suits.length(); si++) {
+            char sc = suits.charAt(si);
+            int sIdx = "SHDC".indexOf(sc);
+            char sym = "♠♥♦♣".charAt(sIdx);
+            for (int r = 0; r < 6; r++) {
+                int bit = 1 << ((r << 2) | sIdx);
+                if ((m & bit) != 0) {
+                    if (sb.length() > 0) sb.append(' ');
+                    sb.append(ranks[r]).append(sym);
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    public synchronized void recordMyPlayedCard(Vision.Card c) {
+        if (c == null) return;
+        int idx = index(c);
+        if (idx >= 0 && idx < 24) {
+            pendingPlayed |= 1 << idx;
+        }
+    }
+
+    public synchronized void observeFrame(Vision.State s, boolean stable) {
+        int hand = mask(s.hand);
+        int table = mask(s.table);
+
+        if (s.deck && s.trumpCard >= 0 && s.trumpCard < 24) {
+            trumpCardIdx = s.trumpCard;
+        }
+
+        if (table != 0) {
+            for (Vision.Card c : s.table) {
+                int idx = index(c);
+                if (idx < 0 || idx >= 24) continue;
+                int bit = 1 << idx;
+                if (stable || c.confidence >= 0.78 || (tableSeenOnce & bit) != 0) {
+                    bout |= bit;
+                } else {
+                    tableSeenOnce |= bit;
+                }
+            }
+            if (prevStableHand != 0) {
+                myBout |= prevStableHand & bout;
+            }
+            if (s.attacking || s.defending) {
+                wasAttacking = s.attacking;
+            }
+        }
+
+        if (!stable) return;
+
+        int confirmed = pendingPlayed & ~hand;
+        myBout |= confirmed;
+        bout |= confirmed;
+        pendingPlayed &= ~confirmed;
+
+        int overlap = hand & discard;
+        boolean deckReturned = s.deck && !sawDeck && discard != 0;
+        boolean freshSixOverlap = table == 0 && Integer.bitCount(hand) == 6 && Integer.bitCount(overlap) >= 2;
+        if (deckReturned || freshSixOverlap) {
+            if (++newGameStreak >= 2) {
+                reset();
+                prevStableHand = hand;
+                sawDeck = s.deck;
+                if (s.deck && s.trumpCard >= 0) trumpCardIdx = s.trumpCard;
+                return;
+            }
+        } else {
+            newGameStreak = 0;
+        }
+
+        for (int i = 0; i < 24; i++) {
+            int bit = 1 << i;
+            if ((overlap & bit) != 0) {
+                if (++conflictStreak[i] >= 3) {
+                    discard &= ~bit;
+                    conflictStreak[i] = 0;
+                }
+            } else {
+                conflictStreak[i] = 0;
+            }
+        }
+
+        if (sawDeck && !s.deck && trumpCardIdx >= 0 && trumpCardIdx < 24) {
+            int tcBit = 1 << trumpCardIdx;
+            if (((hand | table | discard) & tcBit) == 0) {
+                oppKnown |= tcBit;
+            }
+        }
+        sawDeck = s.deck;
+
+        if (table != 0 && prevStableHand != 0) {
+            int leftMyHand = prevStableHand & ~hand;
+            if (Integer.bitCount(leftMyHand) <= 2) {
+                myBout |= leftMyHand;
+                bout |= leftMyHand;
+            }
+        }
+
+        if (table == 0 && bout != 0 && (s.attacking || s.defending)) {
+            if (prevStableHand != 0) {
+                int vanished = prevStableHand & ~hand;
+                if (Integer.bitCount(vanished) == 1 && !s.deck) {
+                    myBout |= vanished;
+                    bout |= vanished;
+                }
+            }
+
+            boolean iTook = (bout & hand) != 0 || (!wasAttacking && s.defending);
+            boolean oppTook = !iTook && (wasAttacking && s.attacking);
+            int rest = bout & ~hand;
+            int theirs = Integer.bitCount(bout & ~myBout);
+
+            if (iTook) {
+                oppN -= theirs;
+            } else if (oppTook) {
+                oppN += Integer.bitCount(myBout);
+                oppKnown |= rest;
+            } else {
+                oppN -= theirs;
+                discard |= rest;
+            }
+
+            int maxPossibleOpp = Math.max(0, 24 - Integer.bitCount(discard) - Integer.bitCount(hand));
+            if (s.deck) {
+                oppN = Math.max(oppN, Math.min(6, maxPossibleOpp));
+            }
+            oppN = Math.max(0, Math.min(oppN, maxPossibleOpp));
+
+            bout = 0;
+            myBout = 0;
+            tableSeenOnce = 0;
+            pendingPlayed = 0;
+        }
+
+        prevStableHand = hand;
+        oppKnown &= ~(hand | table | discard);
+    }
+
+    public void observe(Vision.State s) {
+        observeFrame(s, true);
+    }
+
+    public synchronized DurakAI.Move decide(Vision.State s, char trump, int h) {
+        if (trump == 0 || !s.inGame || s.hand.isEmpty() || !(s.attacking || s.defending)) {
+            lastSource = trump == 0 ? "Kozır gözlənilir" : "Gözləmə";
+            return null;
+        }
+
+        DurakAI.Move fallback = DurakAI.decide(s, trump, h);
+        int my = mask(s.hand);
+        int table = mask(s.table);
+        int open = 0;
+        for (Vision.Card c : DurakAI.open(s.table)) {
+            int idx = index(c);
+            if (idx >= 0 && idx < 24) open |= 1 << idx;
+        }
+        int closed = table & ~open;
+
+        if (s.defending && open == 0) return null;
+
+        boolean oppIsTaking = s.attacking && open != 0 && s.passButton;
+        if (s.attacking && open != 0 && !s.passButton) return null;
+
+        int unseen = 0xFFFFFF & ~(my | table | discard);
+        int t = "SHDC".indexOf(trump);
+        if (t < 0) return fallback;
+
+        if (trumpCardIdx >= 0 && (trumpCardIdx & 3) != t) trumpCardIdx = -1;
+        boolean meAtt = s.attacking;
+        int dLeft = s.deck ? deckLeft(Integer.bitCount(my), Integer.bitCount(table)) : 0;
+        boolean deckEmpty = !s.deck || dLeft == 0;
+        int tcInDeck = (!deckEmpty && trumpCardIdx >= 0 && ((unseen & (1 << trumpCardIdx)) != 0)) ? trumpCardIdx : -1;
+        int[] bestMove = null;
+
+        if (!s.multi && deckEmpty && unseen != 0 && Integer.bitCount(unseen) <= 15 && Integer.bitCount(my) <= 16) {
+            nextGen();
+            pathLen = 0;
+            nodes = 0;
+            exactDeadline = System.nanoTime() + 900_000_000L;
+            int best = -2;
+            try {
+                List<int[]> rootMoves = moves(my, unseen, open, closed, meAtt, oppIsTaking, t, Integer.bitCount(unseen), discard, -1);
+                for (int[] m : rootMoves) {
+                    if (m[0] == TRANSFER && s.slot == null) continue;
+                    int v = applyExact(m, my, unseen, open, closed, meAtt, oppIsTaking, t, Math.max(-1, best), 1);
+                    if (v > best) {
+                        best = v;
+                        bestMove = m;
+                    }
+                    if (best == 1) break;
+                }
+                if (best >= 0 && bestMove != null) {
+                    lastSource = best == 1 ? "Dəqiq Qələbə" : "Dəqiq Heç-heçə";
+                } else {
+                    bestMove = null;
+                }
+            } catch (IllegalStateException tooLarge) {
+                bestMove = null;
+            }
+        }
+
+        if (bestMove == null) {
+            int oppHand = !deckEmpty
+                    ? Math.max(1, oppN - Integer.bitCount(table & ~myBout))
+                    : Math.max(1, Integer.bitCount(unseen));
+            if (s.multi) oppHand = Math.min(6, Math.max(1, Integer.bitCount(unseen)));
+            bestMove = monteCarlo(my, unseen, s.multi ? 0 : oppKnown & unseen, oppHand, open, closed,
+                    meAtt, oppIsTaking, !deckEmpty || s.multi, s.slot != null, t, discard, tcInDeck);
+        }
+
+        if (bestMove == null) {
+            lastSource = "Qayda AI";
+            return fallback;
+        }
+
+        int cx = Vision.W / 2;
+        if (bestMove[0] == TAKE || bestMove[0] == DONE) {
+            if (!(s.takeButton || s.passButton)) return null;
+            String lbl = bestMove[0] == TAKE ? "Götür" : "Pas";
+            return new DurakAI.Move(null, (int) (Vision.W * 0.20), (int) (h * 0.955), lbl + " (" + lastSource + ")");
+        }
+
+        Vision.Card card = find(s.hand, bestMove[1]);
+        if (card == null) return fallback;
+
+        if (bestMove[0] == BEAT) {
+            Vision.Card target = find(s.table, bestMove[2]);
+            if (target == null) return fallback;
+            return new DurakAI.Move(card, target.x + 40, target.y + 90, "Vur " + target + " (" + lastSource + ")");
+        }
+        if (bestMove[0] == TRANSFER) {
+            if (s.slot == null) return fallback;
+            return new DurakAI.Move(card, s.slot[0], s.slot[1], "Perevod (" + lastSource + ")");
+        }
+        String actionLbl = oppIsTaking ? "Yüklə" : (closed == 0 ? "Hücum" : "Əlavə");
+        return new DurakAI.Move(card, cx, (int) (h * (closed == 0 && !oppIsTaking ? 0.45 : 0.60)),
+                actionLbl + " (" + lastSource + ")");
+    }
+
+    private static final class Sim {
+        int my, op, open, closed, n, pos, gone;
+        boolean meAtt, taking;
+        final int[] deck = new int[24];
+    }
+
+    int[] monteCarlo(int my, int unseen, int known, int oppHand, int open, int closed,
+                     boolean meAtt, boolean taking, boolean deck, boolean canTransfer,
+                     int t, int goneMask, int tcInDeck) {
+        int unseenCnt = Math.max(1, Integer.bitCount(unseen));
+        int oppEffective = Math.min(Math.max(Math.max(1, oppHand), Integer.bitCount(known)), unseenCnt);
+        if (deck && tcInDeck >= 0 && oppEffective >= unseenCnt) {
+            oppEffective = Math.max(1, unseenCnt - 1);
+        }
+
+        List<int[]> ms = moves(my, unseen, open, closed, meAtt, taking, t, oppEffective, goneMask, tcInDeck);
+        if (!canTransfer) ms.removeIf(m -> m[0] == TRANSFER);
+
+        if (deck && meAtt && (open == 0 || taking)) {
+            boolean hasNonTrumpOption = false;
+            for (int[] m : ms) {
+                if (m[0] == DONE || (m[0] == PLAY && (m[1] & 3) != t)) {
+                    hasNonTrumpOption = true;
+                    break;
+                }
+            }
+            if (hasNonTrumpOption) {
+                ms.removeIf(m -> m[0] == PLAY && (m[1] & 3) == t);
+            }
+        }
+        // Yumşaldılmış Perevod filtri: yalnız rəqibdə 3+ kart varsa Q/K/A kozırla erkən ötürməni kəs
+        if (deck && !meAtt && open != 0 && !taking && oppEffective > 2) {
+            ms.removeIf(m -> m[0] == TRANSFER && (m[1] & 3) == t && (m[1] >> 2) >= 3);
+        }
+
+        if (ms.isEmpty()) return null;
+        if (ms.size() == 1) {
+            lastSource = "Tək gediş";
+            return ms.get(0);
+        }
+
+        int numMoves = ms.size();
+        double[] sum = new double[numMoves];
+        int[] visits = new int[numMoves];
+        int[] pool = new int[24];
+        Sim sim = new Sim();
+
+        long deadline = System.nanoTime() + budgetNs;
+
+        int warmupRounds = Math.min(95, Math.max(32, 760 / numMoves));
+        for (int i = 0; i < warmupRounds && System.nanoTime() < deadline; i++) {
+            int n = buildDeal(unseen, known, deck ? tcInDeck : -1, pool);
+            int op = deck ? dealOpp(known, oppEffective, pool, n) : unseen;
+            int deckStart = deck ? Math.max(0, oppEffective - Integer.bitCount(known)) : n;
+
+            for (int k = 0; k < numMoves; k++) {
+                setupSim(sim, my, op, open, closed, meAtt, taking, goneMask, pool, deckStart, n, deck ? tcInDeck : -1);
+                sum[k] += rollout(sim, ms.get(k), t);
+                visits[k]++;
+            }
+        }
+
+        int totalVisits = 0;
+        for (int v : visits) totalVisits += v;
+        int maxExtra = 60000;
+
+        for (int iter = 0; iter < maxExtra && System.nanoTime() < deadline; iter++) {
+            int pick = 0;
+            double bestUcb = -1e9;
+            double logTotal = Math.log(Math.max(1, totalVisits));
+            for (int k = 0; k < numMoves; k++) {
+                double mean = sum[k] / Math.max(1, visits[k]);
+                double ucb = mean + 0.62 * Math.sqrt(logTotal / Math.max(1, visits[k]));
+                if (ucb > bestUcb) {
+                    bestUcb = ucb;
+                    pick = k;
+                }
+            }
+            int n = buildDeal(unseen, known, deck ? tcInDeck : -1, pool);
+            int op = deck ? dealOpp(known, oppEffective, pool, n) : unseen;
+            int deckStart = deck ? Math.max(0, oppEffective - Integer.bitCount(known)) : n;
+            setupSim(sim, my, op, open, closed, meAtt, taking, goneMask, pool, deckStart, n, deck ? tcInDeck : -1);
+            sum[pick] += rollout(sim, ms.get(pick), t);
+            visits[pick]++;
+            totalVisits++;
+        }
+
+        int best = 0;
+        double bestScore = -1e9;
+        for (int k = 0; k < numMoves; k++) {
+            double rate = visits[k] > 0 ? sum[k] / visits[k] : 0.0;
+            double adjusted = rate - k * 0.0018;
+            adjusted -= 0.03 * throwInRisk(ms.get(k), open | closed, unseen, known, oppEffective);
+            if (adjusted > bestScore) {
+                bestScore = adjusted;
+                best = k;
+            }
+        }
+        double winPct = visits[best] > 0 ? (sum[best] / visits[best]) * 100.0 : 50.0;
+        lastSource = "MC " + Math.round(winPct) + "%";
+        return ms.get(best);
+    }
+
+    double throwInRisk(int[] m, int table, int unseen, int known, int oppHand) {
+        if (m[0] != BEAT || (rankCards(table) & (1 << m[1])) != 0) return 0;
+        int rankMask = 15 << ((m[1] >> 2) << 2);
+        if ((known & rankMask) != 0) return 1.0;
+        int hidden = Integer.bitCount(unseen & ~known);
+        int slots = Math.max(0, oppHand - Integer.bitCount(known));
+        if (hidden == 0) return 0;
+        double none = 1.0;
+        int same = Integer.bitCount(unseen & rankMask);
+        for (int i = 0; i < same; i++) none *= Math.max(0, hidden - slots - i) / (double) Math.max(1, hidden - i);
+        return 1.0 - none;
+    }
+
+    private int buildDeal(int unseen, int known, int tcInDeck, int[] pool) {
+        int exclude = known | (tcInDeck >= 0 ? (1 << tcInDeck) : 0);
+        int n = 0;
+        for (int m = unseen & ~exclude; m != 0; m &= m - 1) {
+            pool[n++] = Integer.numberOfTrailingZeros(m);
+        }
+        for (int k = n - 1; k > 0; k--) {
+            int j = rnd.nextInt(k + 1);
+            int tmp = pool[k];
+            pool[k] = pool[j];
+            pool[j] = tmp;
+        }
+        return n;
+    }
+
+    private int dealOpp(int known, int oppHand, int[] pool, int n) {
+        int op = known;
+        int need = oppHand - Integer.bitCount(op);
+        for (int p = 0; p < need && p < n; p++) {
+            op |= 1 << pool[p];
+        }
+        return op;
+    }
+
+    private void setupSim(Sim g, int my, int op, int open, int closed, boolean meAtt,
+                          boolean taking, int goneMask, int[] pool, int deckStart, int n, int tcInDeck) {
+        g.my = my;
+        g.op = op;
+        g.open = open;
+        g.closed = closed;
+        g.meAtt = meAtt;
+        g.taking = taking;
+        g.gone = goneMask;
+        g.pos = 0;
+        g.n = 0;
+        for (int q = deckStart; q < n; q++) g.deck[g.n++] = pool[q];
+        if (tcInDeck >= 0 && ((my | op | open | closed | goneMask) & (1 << tcInDeck)) == 0) {
+            g.deck[g.n++] = tcInDeck;
+        }
+    }
+
+    private double rollout(Sim g, int[] m, int t) {
+        for (int ply = 0; ply < 240; ply++) {
+            if (m == null) break;
+            step(g, m);
+            if (!g.taking && g.open == 0 && g.pos >= g.n && (g.my == 0 || g.op == 0)) {
+                return g.my == g.op ? 0.5 : (g.my == 0 ? 1.0 : 0.0);
+            }
+            m = policy(g, t);
+        }
+        return evalTerminalFallback(g, t);
+    }
+
+    private double evalTerminalFallback(Sim g, int t) {
+        int tMask = suitMask(t);
+        int myTrumps = Integer.bitCount(g.my & tMask);
+        int opTrumps = Integer.bitCount(g.op & tMask);
+        int score = (Integer.bitCount(g.op) - Integer.bitCount(g.my)) * 2 + (myTrumps - opTrumps) * 3;
+        return 1.0 / (1.0 + Math.exp(-score * 0.25));
+    }
+
+    private void step(Sim g, int[] m) {
+        boolean meMoves = g.taking ? g.meAtt : ((g.open != 0) != g.meAtt);
+        int bit = 1 << m[1];
+        if (m[0] == PLAY || m[0] == BEAT || m[0] == TRANSFER) {
+            if (meMoves) g.my &= ~bit; else g.op &= ~bit;
+        }
+        if (m[0] == PLAY) {
+            g.open |= bit;
+        } else if (m[0] == BEAT) {
+            g.open &= ~(1 << m[2]);
+            g.closed |= bit | (1 << m[2]);
+        } else if (m[0] == TRANSFER) {
+            g.open |= bit;
+            g.meAtt = !g.meAtt;
+        } else if (m[0] == TAKE) {
+            g.taking = true;
+        } else if (m[0] == DONE) {
+            if (g.taking) {
+                if (g.meAtt) g.op |= g.open | g.closed;
+                else g.my |= g.open | g.closed;
+                g.open = g.closed = 0;
+                g.taking = false;
+                draw(g, g.meAtt);
+                draw(g, !g.meAtt);
+            } else {
+                g.gone |= g.closed;
+                g.closed = 0;
+                draw(g, g.meAtt);
+                draw(g, !g.meAtt);
+                g.meAtt = !g.meAtt;
+            }
+        }
+    }
+
+    private static void draw(Sim g, boolean me) {
+        while (g.pos < g.n && Integer.bitCount(me ? g.my : g.op) < 6) {
+            int bit = 1 << g.deck[g.pos++];
+            if (me) g.my |= bit; else g.op |= bit;
+        }
+    }
+
+    private int[] policy(Sim g, int t) {
+        int deckLeft = g.n - g.pos;
+        boolean hasDeck = deckLeft > 0;
+        boolean richDeck = deckLeft >= 5;
+        boolean lateDeck = deckLeft > 0 && deckLeft <= 3;
+        boolean meMoves = g.taking ? g.meAtt : ((g.open != 0) != g.meAtt);
+        int hand = meMoves ? g.my : g.op;
+        int tMask = suitMask(t);
+        boolean hasNonTrump = (hand & ~tMask) != 0;
+        int tableMask = g.open | g.closed;
+        int tableRanks = rankCards(tableMask);
+        int tableCards = Integer.bitCount(tableMask);
+        int bottomTc = hasDeck ? g.deck[g.n - 1] : -1;
+        int knownDeadBase = g.gone | hand | tableMask | (bottomTc >= 0 ? (1 << bottomTc) : 0);
+
+        List<int[]> ms = moves(g.my, g.op, g.open, g.closed, g.meAtt, g.taking, t, Integer.bitCount(g.op), g.gone, bottomTc);
+        if (ms.isEmpty()) return null;
+
+        int[] best = null;
+        int bv = Integer.MAX_VALUE;
+
+        for (int i = 0; i < ms.size(); i++) {
+            int[] m = ms.get(i);
+            int kind = m[0];
+            int c = m[1];
+            int rank = c >> 2;
+            boolean isTrump = (c & 3) == t;
+            int rankMask = 15 << (rank << 2);
+            int deadOfRank = Integer.bitCount(knownDeadBase & rankMask);
+            int v;
+
+            if (kind == BEAT) {
+                int attIsTrump = ((m[2] & 3) == t) ? 1 : 0;
+                v = rank * 2 + (isTrump ? (richDeck ? 26 : (hasDeck ? 19 : 12)) : 0);
+                if (hasDeck && isTrump && rank >= 4 && attIsTrump == 0) v += 8;
+                if ((tableRanks & (1 << c)) != 0) v -= 7;
+                if (deadOfRank >= 3) v -= 3;
+                int attRank = m[2] >> 2;
+                if (!isTrump && (rank - attRank) >= 3) v += 2;
+            } else if (kind == TRANSFER) {
+                if (isTrump) {
+                    v = rank * 2 + (hasDeck ? (rank >= 2 ? 22 : 10) : 5) - 6;
+                } else {
+                    v = rank * 2 - 11;
+                }
+                if (deadOfRank >= 3) v -= 4;
+            } else if (kind == TAKE) {
+                if (!hasDeck) v = 64;
+                else if (richDeck) v = 18 + tableCards * 5;
+                else if (lateDeck) v = 26 + tableCards * 4;
+                else v = 22 + tableCards * 5;
+            } else if (kind == PLAY) {
+                if (g.taking) {
+                    boolean finishesNow = !hasDeck && Integer.bitCount(hand) == 1;
+                    if (finishesNow) v = -60;
+                    else {
+                        v = rank * 2 + (isTrump ? (hasDeck ? 45 : 16) : 0) - 4;
+                        if (hasDeck && rank == 5) v += 10;
+                    }
+                } else if (g.closed == 0) {
+                    v = rank * 2 + (isTrump ? (hasDeck ? (hasNonTrump ? 48 : 16) : 13) : 0);
+                    int inHandNonTrumpSame = Integer.bitCount((hand & ~tMask) & rankMask);
+                    if (!isTrump && rank <= 4) {
+                        if (inHandNonTrumpSame >= 3) v -= 13;
+                        else if (inHandNonTrumpSame == 2) v -= 9;
+                    }
+                    if (!isTrump && deadOfRank >= 4) v -= 5;
+                    else if (!isTrump && deadOfRank == 3) v -= 3;
+                    if (hasDeck && !isTrump && rank == 5 && Integer.bitCount(hand & ~tMask) > 1) v += 9;
+                    if (!hasDeck && isTrump && rank == 5 && Integer.bitCount(hand) == 2) v -= 18;
+                } else {
+                    v = rank * 2 + (isTrump ? (hasDeck ? 45 : 15) : 0) - 5;
+                    if (!hasDeck && Integer.bitCount(hand) == 1) v -= 45;
+                }
+            } else {
+                if (g.taking) v = hasDeck ? 11 : 26;
+                else v = hasDeck ? (lateDeck ? 17 : 10) : 36;
+            }
+
+            if (v < bv) {
+                bv = v;
+                best = m;
+            }
+        }
+        return best;
+    }
+
+    static Vision.Card find(List<Vision.Card> l, int i) {
+        for (Vision.Card c : l) if (index(c) == i) return c;
+        return null;
+    }
+
+    static boolean beats(int d, int a, int t) {
+        return ((d & 3) == (a & 3) && (d >> 2) > (a >> 2)) || ((d & 3) == t && (a & 3) != t);
+    }
+
+    static int rankCards(int m) {
+        int out = 0;
+        for (int r = 0; r < 6; r++) {
+            int maskR = 15 << (r << 2);
+            if ((m & maskR) != 0) out |= maskR;
+        }
+        return out;
+    }
+
+    private List<int[]> moves(int my, int op, int open, int closed, boolean meAtt,
+                              boolean taking, int t, int oppCardLimit, int goneMask, int tcInDeck) {
+        List<int[]> out = new ArrayList<>(12);
+        int att = meAtt ? my : op;
+        int def = meAtt ? op : my;
+        int attCount = meAtt ? Integer.bitCount(my) : oppCardLimit;
+        int defCount = meAtt ? oppCardLimit : Integer.bitCount(my);
+        int openCount = Integer.bitCount(open);
+        int closedPairs = Integer.bitCount(closed) >> 1;
+        int attacksSoFar = openCount + closedPairs;
+        int tableMask = open | closed;
+        int tableRanks = rankCards(tableMask);
+        int extraKnown = goneMask | (tcInDeck >= 0 ? (1 << tcInDeck) : 0);
+
+        if (taking) {
+            if (attacksSoFar < 6 && openCount < defCount) {
+                int can = att & tableRanks;
+                for (int d = can; d != 0; d &= d - 1) {
+                    out.add(new int[]{PLAY, Integer.numberOfTrailingZeros(d), 0});
+                }
+                if (out.size() > 1) {
+                    out.sort((m1, m2) -> cardCost(m1[1], t) - cardCost(m2[1], t));
+                }
+            }
+            out.add(new int[]{DONE, 0, 0});
+            return out;
+        }
+
+        if (open != 0) {
+            if (closed == 0 && openCount < 4 && attCount >= openCount + 1) {
+                int trStart = out.size();
+                for (int d = def & rankCards(open); d != 0; d &= d - 1) {
+                    out.add(new int[]{TRANSFER, Integer.numberOfTrailingZeros(d), 0});
+                }
+                if (out.size() - trStart > 1) {
+                    out.subList(trStart, out.size()).sort((m1, m2) -> cardCost(m1[1], t) - cardCost(m2[1], t));
+                }
+            }
+            int beatStart = out.size();
+            for (int a = open; a != 0; a &= a - 1) {
+                int x = Integer.numberOfTrailingZeros(a);
+                for (int d = def; d != 0; d &= d - 1) {
+                    int c = Integer.numberOfTrailingZeros(d);
+                    if (beats(c, x, t)) out.add(new int[]{BEAT, c, x});
+                }
+            }
+            if (out.size() - beatStart > 1) {
+                out.subList(beatStart, out.size()).sort((m1, m2) ->
+                        beatOrderCost(m1[1], tableRanks, extraKnown, t) - beatOrderCost(m2[1], tableRanks, extraKnown, t));
+            }
+            out.add(new int[]{TAKE, 0, 0});
+        } else {
+            if (attacksSoFar < 6 && defCount > 0) {
+                int can = closed == 0 ? att : (att & rankCards(closed));
+                for (int d = can; d != 0; d &= d - 1) {
+                    out.add(new int[]{PLAY, Integer.numberOfTrailingZeros(d), 0});
+                }
+                if (out.size() > 1) {
+                    boolean firstAttack = closed == 0;
+                    out.sort((m1, m2) ->
+                            attackOrderCost(m1[1], att, extraKnown, firstAttack, t)
+                                    - attackOrderCost(m2[1], att, extraKnown, firstAttack, t));
+                }
+            }
+            if (closed != 0) out.add(new int[]{DONE, 0, 0});
+        }
+        return out;
+    }
+
+    private static int cardCost(int c, int t) {
+        return (c >> 2) * 2 + ((c & 3) == t ? 24 : 0);
+    }
+
+    private static int beatOrderCost(int c, int tableRanks, int extraKnown, int t) {
+        int cost = cardCost(c, t);
+        if ((tableRanks & (1 << c)) != 0) cost -= 6;
+        int rankMask = 15 << ((c >> 2) << 2);
+        if (Integer.bitCount(extraKnown & rankMask) >= 2) cost -= 2;
+        return cost;
+    }
+
+    private static int attackOrderCost(int c, int attHand, int extraKnown, boolean firstAttack, int t) {
+        int cost = cardCost(c, t);
+        int rank = c >> 2;
+        int rankMask = 15 << (rank << 2);
+        int nonTrumpHand = attHand & ~suitMask(t);
+        if (firstAttack && (c & 3) != t) {
+            int sameNonTrump = Integer.bitCount(nonTrumpHand & rankMask);
+            if (sameNonTrump >= 3 && rank <= 4) cost -= 10;
+            else if (sameNonTrump == 2 && rank <= 3) cost -= 5;
+            if (rank == 5 && Integer.bitCount(nonTrumpHand) > 1) cost += 6;
+        }
+        int accounted = Integer.bitCount((extraKnown | attHand) & rankMask);
+        if (accounted >= 4) cost -= 5;
+        else if (accounted == 3) cost -= 2;
+        return cost;
+    }
+
+    private void nextGen() {
+        if (++currentGen == Integer.MAX_VALUE) {
+            Arrays.fill(ttGen, 0);
+            currentGen = 1;
+        }
+    }
+
+    private static int ttSlot(long hi, long lo) {
+        long h = hi * 0x9E3779B97F4A7C15L ^ (lo * 0xBF58476D1CE4E5B9L);
+        h ^= (h >>> 30);
+        return (int) h & TT_MASK;
+    }
+
+    private boolean pushPath(long hi, long lo) {
+        for (int i = 0; i < pathLen; i++) {
+            if (pathHi[i] == hi && pathLo[i] == lo) return false;
+        }
+        pathHi[pathLen] = hi;
+        pathLo[pathLen] = lo;
+        pathLen++;
+        return true;
+    }
+
+    private int applyExact(int[] m, int my, int op, int open, int closed,
+                           boolean meAtt, boolean taking, int t, int alpha, int beta) {
+        boolean meMoves = taking ? meAtt : ((open != 0) != meAtt);
+        int bit = 1 << m[1];
+        if (m[0] == PLAY || m[0] == BEAT || m[0] == TRANSFER) {
+            if (meMoves) my &= ~bit; else op &= ~bit;
+        }
+        if (m[0] == PLAY) {
+            open |= bit;
+        } else if (m[0] == BEAT) {
+            open &= ~(1 << m[2]);
+            closed |= bit | (1 << m[2]);
+        } else if (m[0] == TRANSFER) {
+            open |= bit;
+            meAtt = !meAtt;
+        } else if (m[0] == TAKE) {
+            taking = true;
+        } else if (m[0] == DONE) {
+            if (taking) {
+                if (meAtt) op |= open | closed;
+                else my |= open | closed;
+                open = closed = 0;
+                taking = false;
+            } else {
+                closed = 0;
+                meAtt = !meAtt;
+            }
+        }
+        return solve(my, op, open, closed, meAtt, taking, t, alpha, beta);
+    }
+
+    private int solve(int my, int op, int open, int closed, boolean meAtt, boolean taking,
+                      int t, int alpha, int beta) {
+        if (!taking && open == 0 && (my == 0 || op == 0)) {
+            return my == op ? 0 : (my == 0 ? 1 : -1);
+        }
+        if (++nodes > 1_600_000 || pathLen >= MAX_DEPTH) {
+            throw new IllegalStateException("limit");
+        }
+        if ((nodes & 4095) == 0 && System.nanoTime() > exactDeadline) {
+            throw new IllegalStateException("time");
+        }
+
+        long hi = (long) my | ((long) op << 24) | (meAtt ? (1L << 48) : 0L) | (taking ? (1L << 49) : 0L);
+        long lo = (long) open | ((long) closed << 24);
+
+        int origAlpha = alpha;
+        int origBeta = beta;
+        int slot = ttSlot(hi, lo);
+
+        if (ttGen[slot] == currentGen && ttHi[slot] == hi && ttLo[slot] == lo) {
+            int packed = ttVal[slot] & 0xFF;
+            int flag = packed >> 4;
+            int val = (packed & 0x0F) - 2;
+            if (flag == FLAG_EXACT) return val;
+            if (flag == FLAG_LOWER && val > alpha) alpha = val;
+            else if (flag == FLAG_UPPER && val < beta) beta = val;
+            if (alpha >= beta) return val;
+        }
+
+        if (!pushPath(hi, lo)) return 0;
+
+        boolean meMoves = taking ? meAtt : ((open != 0) != meAtt);
+        int best = meMoves ? -2 : 2;
+        List<int[]> ms = moves(my, op, open, closed, meAtt, taking, t, Integer.bitCount(op), 0, -1);
+
+        for (int i = 0; i < ms.size(); i++) {
+            int v = applyExact(ms.get(i), my, op, open, closed, meAtt, taking, t, alpha, beta);
+            if (meMoves) {
+                if (v > best) best = v;
+                if (best > alpha) alpha = best;
+            } else {
+                if (v < best) best = v;
+                if (best < beta) beta = best;
+            }
+            if (alpha >= beta) break;
+        }
+
+        pathLen--;
+
+        int flag = best <= origAlpha ? FLAG_UPPER : (best >= origBeta ? FLAG_LOWER : FLAG_EXACT);
+        ttGen[slot] = currentGen;
+        ttHi[slot] = hi;
+        ttLo[slot] = lo;
+        ttVal[slot] = (byte) ((flag << 4) | (best + 2));
+        return best;
+    }
+}
